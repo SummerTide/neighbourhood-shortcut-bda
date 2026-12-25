@@ -2,6 +2,10 @@
 
 Code for the paper *Neighbourhood shortcuts in building damage assessment from very-high-resolution satellite imagery: diagnosis and a building-evidence plug-in* (submitted to Remote Sensing of Environment).
 
+**Authors:** JianChong Guo, YuTing Wan, Kefan Li, AiLong Ma, and YanFei Zhong.
+
+**Preprint:** [arXiv:2610.38162](https://arxiv.org/abs/2610.38162) (2026).
+
 | File | Content |
 |---|---|
 | `scoring.py` | The plug-in as a class-wise product of experts, Eq. (1) of the paper |
@@ -123,6 +127,22 @@ The code covers all tables of the paper with measured results and the results in
 - KR-GAT and Damage-TriageFormer write their test scores with their own scripts in `baselines/`, so they are not scored with `score.sh real`. Their wrappers serve the relocation test.
 - BRIGHT has three classes. `scripts/` sets `BDA_N_CLASSES=3` for its training and scoring.
 - The authors of ChangeOS release the model for inference. The network that was trained for the lower part of Table 9 is not part of this repository, and the docstring of `baselines/changeos_reweight.py` lists its settings.
+
+## Citation
+
+If you use the evaluation protocol, building-evidence plug-in, or experimental code in academic work, please cite the manuscript below. Please also cite the original datasets and baseline methods used in your experiments.
+
+```bibtex
+@misc{guo2026neighbourhood,
+  title         = {Neighbourhood shortcuts in building damage assessment from very-high-resolution satellite imagery: diagnosis and a building-evidence plug-in},
+  author        = {Guo, JianChong and Wan, YuTing and Li, Kefan and Ma, AiLong and Zhong, YanFei},
+  year          = {2026},
+  eprint        = {2610.38162},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CV},
+  url           = {https://arxiv.org/abs/2610.38162}
+}
+```
 
 ## Licence
 
