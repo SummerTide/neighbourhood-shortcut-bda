@@ -13,8 +13,8 @@ two layers (4 heads), LN -> Linear(4); loss = effective-number weighted CE + 0.2
 krgat). Mini-batches are groups of training tiles with their 2-hop neighbourhoods (exact for 2 layers).
 Train on official train, select epoch and seed on val (hold), test once.
 
-Stages: --stage train (all models x seeds), --stage test (best seed per model: harness outputs +
-counterfactual on the official test split, written to footprint_bda/results/harness/<name>/).
+Stages: --stage train (all models x seeds), --stage test (best seed per model on the official test split, written
+to results/harness/<name>/ in the format of harness.py).
 
 Paper recipe -> implementation (choices the paper leaves open are marked *):
   PPC patch      tight box of the polygon + small margin*(max(8 px, 10 % of the box side)), pre and post
@@ -44,7 +44,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from common import DATA, IMG, PATCH, PROJ, ROLLUPS, ROOT, inpainted_ppc_patch, ppc_box, ppc_patch
+from common import DATA, PROJ, ROLLUPS, ROOT
 from train_encoder import PPCEncoder, class_weights, cls_loss, to_input
 
 FEATS = {"ppc_r50": ("feats_ppc_r50.f16", 2048), "in1k_r50": ("feats_in1k_r50.f16", 4096)}
@@ -405,28 +405,6 @@ def ego_union(G, centres, hops=2):
     return np.concatenate(nodes), np.concatenate(nbrs), np.array(cpos)
 
 
-@torch.no_grad()
-def ego_predict(model, G, centres, centre_x=None, centre_rollup=None, batch=256):
-    """Probabilities at the centres, each in its own ego graph; optionally with the centre's input
-    features / disaster type replaced (centre_x: (n, d) tensor, centre_rollup: (n,) tensor)."""
-    model.eval()
-    hops = len(model.layers) if model.kind != "patch" else 0
-    out = []
-    for s in range(0, len(centres), batch):
-        c = centres[s:s + batch]
-        nodes, nbr, cpos = ego_union(G, c, hops)
-        nodes_t, cpos_t = torch.from_numpy(nodes).to(DEV), torch.from_numpy(cpos).to(DEV)
-        x = G.x[nodes_t].float()
-        r = G.rollup[nodes_t].clone()
-        if centre_x is not None:
-            x[cpos_t] = centre_x[s:s + batch].float()
-        if centre_rollup is not None:
-            r[cpos_t] = centre_rollup[s:s + batch]
-        lo = model(x, torch.from_numpy(nbr).to(DEV), G.u[nodes_t], G.d[nodes_t], r)
-        out.append(torch.softmax(lo.float(), 1)[cpos_t].cpu().numpy())
-    return np.concatenate(out)
-
-
 def frozen_encoder(feat):
     """The frozen patch encoder of `feat` as a function uint8 (B, P, P, 6) tensor -> (B, d) float16
     array, computed exactly as the stored embeddings were (train_encoder.py)."""
@@ -456,38 +434,6 @@ def frozen_encoder(feat):
     return encode
 
 
-def inpainted_features(te, targets, args):
-    """Frozen-encoder embeddings of the targets' PPC patches with the building (+4 px) inpainted."""
-    from bda_data import polygons
-    scenes = pd.read_csv(f"{PROJ}/data/scenes.csv", usecols=["scene_id"])
-    mm = {k: np.memmap(f"{PROJ}/data/{k}.u8", np.uint8, "r", shape=(len(scenes), IMG, IMG, 3)) for k in ("pre", "post")}
-    encode = frozen_encoder(args.feat)
-    n_all = len(np.load(f"{DATA}/graph.npz")["split"])
-    bank = np.memmap(f"{DATA}/ppc_{PATCH}.u8", np.uint8, "r", shape=(n_all, PATCH, PATCH, 6))
-    fname, dim = FEATS[args.feat]
-    stored = np.memmap(f"{DATA}/{fname}", np.float16, "r", shape=(n_all, dim))
-    polys = polygons(te.wkt_pre.to_numpy()[targets])
-    boxes = te[["minx", "miny", "maxx", "maxy"]].to_numpy(np.float64)[targets]
-    patches, plain = np.zeros((len(targets), PATCH, PATCH, 6), np.uint8), np.zeros((len(targets), PATCH, PATCH, 6), np.uint8)
-    sid = te.scene_id.to_numpy()[targets]
-    for s in np.unique(sid):
-        pre, post = np.ascontiguousarray(mm["pre"][s]), np.ascontiguousarray(mm["post"][s])
-        for k in np.flatnonzero(sid == s):
-            box = ppc_box(*boxes[k])
-            patches[k] = inpainted_ppc_patch(pre, post, polys[k], box)
-            plain[k] = ppc_patch(pre, post, box)
-    gid = args.test_global[targets]
-    inv = np.argsort(np.argsort(gid))
-    assert (plain == bank[np.sort(gid)][inv]).all(), "PPC crop differs from the bank"
-    check = encode(plain[:256])
-    ref = np.asarray(stored[np.sort(gid[:256])])[np.argsort(np.argsort(gid[:256]))].astype(np.float32)
-    print(f"  re-encoded vs stored embeddings: max abs diff {np.abs(check.astype(np.float32) - ref).max():.4f} "
-          f"(mean |f| {np.abs(ref).mean():.3f})", flush=True)
-    np.savez_compressed(f"{ROOT}/results/{args.feat}/inpainted_targets.npz", building_id=te.building_id.to_numpy()[targets],
-                        patches=patches[:64], plain=plain[:64])
-    return encode(patches)
-
-
 def harness_tables(te, probs, cat):
     from bda_metrics import building_metrics
     y = te.label.to_numpy()
@@ -503,59 +449,18 @@ def harness_tables(te, probs, cat):
 
 
 def stage_test(args):
-    """Best-on-hold seed per model -> test predictions in harness format, plus the counterfactual on
-    the targets and donors of analysis/context_swap.py (seed 0; isolated damage / isolated intact all,
-    1500 concordant damage / intact). Share predicted damaged (argmax >= minor) for:
-      original         the target in its own test graph
-      intact context   the target node (its embedding, area/perimeter and disaster token) moved into
-                       the place of a donor building of an all-intact neighbourhood: every neighbour
-                       (1 and 2 hops, with the donor's geometry) is the donor's
-      damaged context  the same with a donor of an all-major/destroyed neighbourhood
-      building gone    the target's embedding replaced by that of its PPC patch with the footprint
-                       (+4 px) inpainted (Telea, as harness.py); neighbours unchanged
-      building gone (neighbour-mean feature)  ... replaced by the mean embedding of its 16 neighbours
-    """
+    """Test predictions of the seed with the best validation macro-F1 of every model, in the format of harness.py."""
     from bda_data import load_tables
-    from discordant import categories
+    from strata import categories
     g, X = load_inputs(args.feat)
     Gva, Gte = SplitGraph(g, 1, X), SplitGraph(g, 2, X)
     events = g["events"]
-    scenes, b = load_tables(f"{PROJ}/data")
-    b = b.merge(scenes[["scene_id", "disaster_type"]], on="scene_id")
+    _, b = load_tables(f"{PROJ}/data")
     te = b[(b.official == "test") & (b.label >= 0)].reset_index(drop=True)
     assert (g["building_id"][Gte.idx] == te.building_id.to_numpy()).all(), "test node order != harness order"
-    args.test_global = Gte.idx
-    cat = categories(te, 64)
+    cat = categories(te)
     y = te.label.to_numpy()
     summ = pd.read_csv(f"{ROOT}/results/{args.feat}/val_summary.csv")
-    # counterfactual targets and donors exactly as analysis/context_swap.py (seed 0)
-    rng = np.random.RandomState(0)
-    groups = {"isolated damage": np.flatnonzero(cat == "isolated damage"),
-              "concordant damage": rng.permutation(np.flatnonzero((cat == "concordant") & (y >= 1)))[:args.n_concordant],
-              "isolated intact": np.flatnonzero(cat == "isolated intact"),
-              "concordant intact": rng.permutation(np.flatnonzero((cat == "concordant") & (y == 0)))[:args.n_concordant]}
-    pools = {"intact context": np.flatnonzero((cat == "concordant") & (y == 0)),
-             "damaged context": np.flatnonzero((cat == "concordant") & (y >= 2))}
-    donors = {gname: {v: [] for v in pools} for gname in groups}
-    for gname, idx in groups.items():
-        for _ in idx:
-            for v in pools:
-                donors[gname][v].append(int(rng.choice(pools[v])))
-    targets = np.concatenate(list(groups.values()))
-    gone_feat = None
-    if args.cf:
-        t0 = time.time()
-        gone_feat = np.random.RandomState(1).normal(size=(len(targets), X.shape[1] - 2)).astype(np.float16) if FAKE \
-            else inpainted_features(te, targets, args)
-        print(f"  inpainted embeddings for {len(targets)} targets ({time.time() - t0:.0f}s)", flush=True)
-        comp = []
-        for v, lab_ok in (("intact context", lambda l: l == 0), ("damaged context", lambda l: l >= 2)):
-            dd = np.concatenate([donors[gn][v] for gn in groups])
-            nb = Gte.nbr_np[dd]
-            comp.append(f"{v}: donors' graph neighbours with the donor-pool level {lab_ok(Gte.y_np[nb]).mean():.3f}, "
-                        f"any damage {(Gte.y_np[nb] >= 1).mean():.3f}")
-        print("  " + "; ".join(comp), flush=True)
-    meta_te = Gte.x[:, -2:]
     rows_all = []
     for kind in args.kinds:
         sk = summ[summ.kind == kind].sort_values("macro_f1", ascending=False)
@@ -583,35 +488,9 @@ def stage_test(args):
                             building_id=g["building_id"][Gva.idx], label=Gva.y_np, probs=pva.astype(np.float32))
         print(f"{name} (seed {seed}): hold macro-F1 {sva['macro_f1']:.4f} | test macro-F1 {m['macro_f1']:.4f} QWK {m['qwk']:.4f}",
               flush=True)
-        print(std[["stratum", "n", "acc", "missed_minor", "missed_major", "missed_destroyed"]].round(3).to_string(index=False),
-              flush=True)
+        print(std[["stratum", "n", "acc", *(c for c in std if c.startswith("missed_"))]].round(3).to_string(index=False), flush=True)
         rows_all.append({"model": name, "seed": seed, **{f"hold_{k}": v for k, v in sva.items()},
                          **{f"test_{k}": v for k, v in ste.items()}})
-        if args.cf:
-            rows = []
-            pos = 0
-            for gname, idx in groups.items():
-                n_ = len(idx)
-                base = ego_predict(model, Gte, idx)
-                assert np.abs(base - pte[idx]).max() < 1e-3, "ego-graph prediction differs from the full graph"
-                r = {"targets": gname, "n": n_, "original": float((pte[idx].argmax(1) >= 1).mean())}
-                cx = Gte.x[torch.from_numpy(idx).to(DEV)]
-                cr = Gte.rollup[torch.from_numpy(idx).to(DEV)]
-                for v in pools:
-                    p = ego_predict(model, Gte, np.array(donors[gname][v]), centre_x=cx, centre_rollup=cr)
-                    r[v] = float((p.argmax(1) >= 1).mean())
-                gf = torch.from_numpy(gone_feat[pos:pos + n_]).to(DEV)
-                p = ego_predict(model, Gte, idx, centre_x=torch.cat([gf, meta_te[idx]], 1))
-                r["building gone"] = float((p.argmax(1) >= 1).mean())
-                nb = Gte.nbr[torch.from_numpy(idx).to(DEV)]
-                nbm = (Gte.x[nb.clamp(min=0)][..., :-2].float() * (nb >= 0)[..., None]).sum(1) / (nb >= 0).sum(1, keepdim=True)
-                p = ego_predict(model, Gte, idx, centre_x=torch.cat([nbm, meta_te[idx].float()], 1))
-                r["building gone (neighbour-mean feature)"] = float((p.argmax(1) >= 1).mean())
-                rows.append(r)
-                pos += n_
-            cf = pd.DataFrame(rows)
-            cf.to_csv(f"{out}/harness_counterfactual.csv", index=False)
-            print(cf.round(3).to_string(index=False), flush=True)
     path = f"{ROOT}/results/{args.feat}/hold_test_summary.csv"
     df = pd.DataFrame(rows_all)
     if os.path.exists(path):
@@ -636,8 +515,6 @@ def main():
     ap.add_argument("--lam-res", type=float, default=0.1)
     ap.add_argument("--lam-k", type=float, default=1.0)
     ap.add_argument("--kernel-lr-mult", type=float, default=10.0)
-    ap.add_argument("--n-concordant", type=int, default=1500)
-    ap.add_argument("--no-cf", dest="cf", action="store_false")
     ap.add_argument("--max-steps", type=int, default=0, help="smoke test: steps per epoch")
     ap.add_argument("--patience", type=int, default=0, help="stop after this many epochs without val gain (0 = off)")
     ap.add_argument("--harness-root", default=f"{PROJ}/results/harness")

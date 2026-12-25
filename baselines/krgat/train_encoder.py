@@ -85,7 +85,7 @@ def run(model, bank, idx, batch=512):
     model.eval()
     logits, feats = [], []
     for s in range(0, len(idx), batch):
-        xb = torch.from_numpy(bank[np.sort(idx[s:s + batch])] if False else bank[idx[s:s + batch]])
+        xb = torch.from_numpy(bank[idx[s:s + batch]])
         with torch.autocast("cuda", dtype=torch.bfloat16):
             lo, f = model(to_input(xb))
         logits.append(lo.float().cpu())

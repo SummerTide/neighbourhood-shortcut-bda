@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+data*/
+datasets/
+external/
+results/
+tables/
+logs/
+*.u8
+*.pt
+*.pth
+baselines/damage_triageformer/crops/
+baselines/damage_triageformer/runs/

@@ -42,8 +42,7 @@ class ChangeOSR101:
 class _TorChange:
     """TorChange models: ImageNet-normalised pre/post stacked to 6 channels; the eval
     output's change_prediction holds softmax probabilities over (background, no, minor,
-    major, destroyed). Weights come from the Hugging Face cache (set HF_HUB_OFFLINE=1 on
-    compute nodes)."""
+    major, destroyed). Weights come from the Hugging Face hub."""
 
     MEAN = torch.tensor([0.485, 0.456, 0.406] * 2).view(1, 6, 1, 1) * 255
     STD = torch.tensor([0.229, 0.224, 0.225] * 2).view(1, 6, 1, 1) * 255
@@ -61,7 +60,10 @@ class _TorChange:
 
 @register("changeos_swint")
 class ChangeOSSwinT(_TorChange):
-    """TorChange ChangeOS with a Swin-T encoder (checkpoint selected on the test split)."""
+    """TorChange ChangeOS with a Swin-T encoder.
+
+    The weights are released by the authors, who selected this checkpoint on the test split.
+    """
 
     def __init__(self, repo="EVER-Z/torchange_example_changeos_swint_on_xview2_best42k"):
         super().__init__()
@@ -148,7 +150,7 @@ for _name, _prefix in [("res34", "Res34"), ("res50", "SeResNext50"), ("dpn92", "
 
 @register("xview2_first_light")
 class XView2FirstLight(XView2First):
-    """One fold per encoder and no TTA, for the counterfactual test."""
+    """One fold per encoder and no TTA, for the relocation test and xFBD."""
 
     def __init__(self):
         super().__init__(seeds=(0,), tta=False)

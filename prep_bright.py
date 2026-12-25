@@ -1,16 +1,15 @@
 #!/usr/bin/env python
 """Index BRIGHT (pre-event optical + post-event SAR) per building, in the table + memmap format of
-prep_dm3.py, so that train_bda.py, harness.py and the analysis scripts run on it unchanged
+prep_official.py, so that train_bda.py, harness.py and the analysis scripts run on it unchanged
 (with BDA_N_CLASSES=3).
 
 Buildings are the instance polygons of the BRIGHT challenge (target_instance_level/*.json,
 categories 1 intact, 2 damaged, 3 destroyed -> labels 0, 1, 2), drawn in the 1024 x 1024 tile grid.
 Splits follow BRIGHT's standard_ML split (train / test); scenes without instance labels or without a
 pre-event image (events whose optical data is not redistributed) are left out. The instance labels
-do not cover the standard_ML val scenes, so val is 10% of the train scenes (seed 0), as in
-prep_dm3cat.py.
+do not cover the standard_ML val scenes, so val is 10% of the train scenes (seed 0).
 The post-event SAR amplitude (one band) is stored in all three channels of post.u8.
-Usage: python prep_bright.py --root ../data_raw/bright --splits ../baselines/BRIGHT/bda_benchmark/dataset/splitname/standard_ML --out data_bright
+Usage: python prep_bright.py --root datasets/BRIGHT --splits external/BRIGHT/bda_benchmark/dataset/splitname/standard_ML --out data_bright
 """
 import argparse
 import csv

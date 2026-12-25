@@ -1,5 +1,5 @@
 """MambaBDA-Small (ChangeMamba, Chen et al., TGRS 2024), retrained on xBD train + tier3 with the
-published recipe and the checkpoint selected on hold (baselines/run_mambabda.sh).
+published recipe and the checkpoint selected on hold (baselines/changemamba/train_mambabda_amp.py).
 
 Inference as in the repo's BDAInferer: RGB, ImageNet mean / std on the 0-255 scale, full
 1024 tiles, fp32, no TTA; channels 1-4 of the damage head's softmax are the damage levels.

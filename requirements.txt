@@ -1,10 +1,10 @@
-torch>=2.1
-torchvision>=0.16
+torch>=2.7
+torchvision>=0.22
 numpy
 pandas
-opencv-python
-shapely>=2.0
+scipy
 scikit-learn
-matplotlib
+shapely>=2.0
+opencv-python>=4.12
 rasterio
-tabulate
+affine

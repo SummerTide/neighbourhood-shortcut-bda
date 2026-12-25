@@ -1,7 +1,6 @@
 """Strong Baseline and DisasterAdaptiveNet (Hafner, Gerard et al., JAG 2025), retrained with the
-repo's strong_baseline_xview2 / disasteradaptivenet_xview2 configs: 40 epochs on 90 % of
-train + tier3, checkpoint with the best validation loss on a stratified 10 % of train + tier3
-(baselines/dan_work, driver scripts/train_dan.py).
+repo's train_network.py and its strong_baseline_xview2 / disasteradaptivenet_xview2 configs: 40 epochs
+on 90 % of train + tier3, checkpoint with the best validation loss on a stratified 10 % of train + tier3.
 
 Inference as in the repo's create_submission.py: BGR (it reads with cv2), x / 127 - 1, pre and
 post stacked to 6 channels, full 1024 tiles, fp32, sigmoid outputs averaged over the identity and
@@ -23,7 +22,7 @@ import torch
 from tile_models import register
 
 REPO = "external/DisasterAdaptiveNet"
-OUTPUT = "external/dan_work/output"
+OUTPUT = "external/DisasterAdaptiveNet/output"  # the output folder given to train_network.py
 TYPE_TO_HAZARD = {"fire": "wildfire", "volcano": "volcano", "earthquake": "earthquake", "tsunami": "earthquake",
                   "wind": "storm", "flooding": "flood"}
 
@@ -99,13 +98,3 @@ class DisasterAdaptiveNet(_DisasterAdaptiveNetRepo):
 
     CONFIG = "disasteradaptivenet_xview2"
     needs_meta = True
-
-
-@register("strong_baseline_cf")
-class StrongBaselineCF(_DisasterAdaptiveNetRepo):
-    """Strong Baseline trained with counterfactual copy-paste of buildings into discordant
-    neighbourhoods (Poisson-blended, same event) and x5 discordance tile sampling
-    (baselines/dan_work/scripts/cf_aug.py); same recipe, selection and inference otherwise."""
-
-    CONFIG = "strong_baseline_xview2"
-    RUN = "strong_baseline_cf"

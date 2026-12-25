@@ -2,7 +2,7 @@
 """Co-register the Islahiye post-event image to the pre-event image (and so to the footprints, which are drawn
 on the pre-event image). The delivered pair is offset by about 5-10 px at 0.5 m, varying across the scene.
 
-1. Phase correlation of gradient-magnitude images in 512 px windows (stride 256), Hann-weighted; a window is kept
+1. Phase correlation of gradient-magnitude images in 256 px windows (stride 128), Hann-weighted; a window is kept
    if its peak response is high and it has texture. Gradient images make the match robust to damage and to
    radiometric differences between the dates.
 2. A smooth displacement field: on a 128 px grid, the Gaussian-weighted (sigma 600 px) median of the window offsets
@@ -12,6 +12,7 @@ on the pre-event image). The delivered pair is offset by about 5-10 px at 0.5 m,
 
 Writes <out>/ with post.npy registered and symlinks to the other files of <data>; registration.json and
 registration_windows.csv hold the field and the residuals.
+The paper uses the pair of register_turkey_int.py, which applies the same field by whole pixels.
 Usage: python register_turkey.py --data data_turkey --out data_turkey_reg
 """
 import argparse

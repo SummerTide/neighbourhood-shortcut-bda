@@ -5,7 +5,13 @@ The repo trains in fp32: on a 40 GB A100 the published recipe (batch 16, 512 cro
 iterations) runs at ~4 s per iteration (~90 h). Mixed precision keeps the recipe (data,
 losses, optimiser, schedule, evaluation and selection) and only changes arithmetic precision.
 EVAL_INTERVAL in the environment overrides the evaluation interval (smoke tests).
-Usage: same arguments as ChangeMamba/changedetection/script/train_MambaBDA.py
+Usage: same arguments as changedetection/script/train_MambaBDA.py of the repo. For the paper, with D the folder of
+prep_xbd_changemamba.py and CM the repo, both as absolute paths:
+  python train_mambabda_amp.py --dataset xBD --batch_size 16 --crop_size 512 --max_iters 80000 --model_type MambaBDA_Small \
+      --model_param_path $CM/saved_models --cfg $CM/changedetection/configs/vssm1/vssm_small_224.yaml \
+      --encoder_pretrained_path $CM/pretrained_weight/vssm_small_0229_ckpt_epoch_222.pth \
+      --train_dataset_path $D/train --train_data_list_path $D/train_set.txt \
+      --test_dataset_path $D/hold --test_data_list_path $D/hold_set.txt --opts TRAIN.USE_CHECKPOINT True
 """
 import os
 import runpy
@@ -13,7 +19,7 @@ import sys
 
 import torch
 
-REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ChangeMamba")
+REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "external", "ChangeMamba"))
 sys.path.insert(0, REPO)
 
 from changedetection.engine import base as engine_base  # noqa: E402

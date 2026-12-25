@@ -18,9 +18,7 @@ holds the xBD adapter, the repo's training loop for that configuration, and the 
            + 0.5 smooth-L1(aux); AdamW lr 3e-5, weight decay 1e-4, cosine over 20 epochs stepped
            per epoch, batch 48, random h/v flips, seed 42; checkpoint = best val macro-F1.
            Probabilities are [1 - g, g * softmax(leaf)].
-  eval     test probabilities -> harness_preds.npz and harness_standard.csv (as harness.py), and
-           the crop-level counterfactual context test of analysis/context_swap.py on this model's
-           crops -> harness_counterfactual.csv.
+  eval     test probabilities -> harness_preds.npz and harness_standard.csv, as harness.py.
 
 Changes made for xBD (everything else is the repo's code and settings):
   - 4 ordinal classes instead of the 5 typology classes: the leaf is 3-way and the aux severity
@@ -29,7 +27,7 @@ Changes made for xBD (everything else is the repo's code and settings):
     scripts/predict_event.py computes it) replaces the connected-component bbox of the
     repo's instance index.
   - The same DINOv3 weights are loaded from the official checkpoint through the reference dinov3
-    code instead of the Hugging Face copy (offline compute nodes, gated HF repo). The class token is
+    code instead of the gated Hugging Face copy. The class token is
     the final-norm CLS, as HF last_hidden_state[:, 0].
   - Matmuls run in TF32 (--precision tf32; the repo used strict fp32), which is about 3x faster on A100.
   - Crops are packed in one file per split instead of one JPEG file per crop. The bytes are the same.
@@ -37,7 +35,7 @@ Changes made for xBD (everything else is the repo's code and settings):
 
   python dtf_xbd.py prepare
   python dtf_xbd.py train --run runs/dtf_lvd [--crops /dev/shm/...]
-  python dtf_xbd.py eval --run runs/dtf_lvd --out ../../footprint_bda/results/harness/damage_triageformer
+  python dtf_xbd.py eval --run runs/dtf_lvd --out ../../results/harness/damage_triageformer
 """
 import argparse
 import contextlib
@@ -62,12 +60,12 @@ REPO = os.path.join(PROJ, "external/Damage-TriageFormer")
 DINOV3_REPO = os.path.join(PROJ, "external/dinov3")
 CKPT_DIR = os.path.join(PROJ, "external/checkpoints")
 HERE = os.path.dirname(os.path.abspath(__file__))
-for _p in (DINOV3_REPO, os.path.join(PROJ, "analysis"), PROJ, os.path.join(REPO, "scripts")):
+for _p in (DINOV3_REPO, PROJ, os.path.join(REPO, "scripts")):
     sys.path.insert(0, _p)
 import train_crop_r2 as dtf  # noqa: E402  the repo's crop mode
-from bda_data import IMG, load_tables, polygons  # noqa: E402
+from bda_data import IMG, load_tables  # noqa: E402
 from bda_metrics import building_metrics  # noqa: E402
-from discordant import categories  # noqa: E402
+from strata import categories  # noqa: E402
 
 cv2.setNumThreads(1)  # one thread per process (data workers, prepare pool)
 N_CLASSES = 4
@@ -78,7 +76,6 @@ HF_NAME = "facebook/dinov3-vitl16-pretrain-lvd1689m"
 WEIGHTS = {"lvd": "dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth", "sat": "dinov3_vitl16_pretrain_sat493m-eadcf0ff.pth"}
 NORM = {"lvd": (dtf.MEAN, dtf.STD),  # ImageNet statistics, as the repo
         "sat": (np.array([0.430, 0.411, 0.296], np.float32), np.array([0.213, 0.156, 0.143], np.float32))}
-CF_MARGIN = 4  # px around the footprint that stays with the building (analysis/context_swap.py)
 
 
 # ---------------------------------------------------------------- crops
@@ -90,12 +87,6 @@ def pixel_boxes(df):
     x1 = np.maximum(np.ceil(df.maxx.to_numpy() - 1e-6), x0 + 1)
     y1 = np.maximum(np.ceil(df.maxy.to_numpy() - 1e-6), y0 + 1)
     return np.stack([x0, y0, x1, y1], 1).astype(np.int64)
-
-
-def crop_window(box):
-    """The tile window make_crop resizes: bbox + MARGIN px, clipped to the tile."""
-    x0, y0, x1, y1 = (int(v) for v in box)
-    return max(0, x0 - dtf.MARGIN), max(0, y0 - dtf.MARGIN), min(IMG, x1 + dtf.MARGIN), min(IMG, y1 + dtf.MARGIN)
 
 
 def dtf_crop(tile, box):
@@ -350,80 +341,13 @@ def train(args):
 
 # ---------------------------------------------------------------- evaluation
 
-def counterfactual(model, te, cat, post_path, n_scenes, norm, n_concordant=1500, limit=0, batch=128):
-    """analysis/context_swap.py on this model's crops. Targets and donors are drawn exactly as there
-    (RandomState(0), the same calls in the same order). Every variant is a crop of the repo's geometry:
-      original         the target's crop
-      intact context   the footprint dilated by CF_MARGIN px (in tile pixels) kept, the rest of the crop
-                       from the crop of a building in an all-intact neighbourhood
-      damaged context  the same with a building in an all-major/destroyed neighbourhood
-      building gone    the footprint and its margin inpainted (Telea, radius 7) in the target's crop
-    Each composite then goes through the JPEG round trip and normalisation of every other crop.
-    Returns the share predicted damaged (argmax >= minor) per group and variant, and the original
-    probabilities of the targets."""
-    rng = np.random.RandomState(0)
-    y = te.label.to_numpy()
-    groups = {"isolated damage": np.flatnonzero(cat == "isolated damage"),
-              "concordant damage": rng.permutation(np.flatnonzero((cat == "concordant") & (y >= 1)))[:n_concordant],
-              "isolated intact": np.flatnonzero(cat == "isolated intact"),
-              "concordant intact": rng.permutation(np.flatnonzero((cat == "concordant") & (y == 0)))[:n_concordant]}
-    if limit:
-        groups = {g: idx[:limit] for g, idx in groups.items()}
-    donors = {"intact context": np.flatnonzero((cat == "concordant") & (y == 0)),
-              "damaged context": np.flatnonzero((cat == "concordant") & (y >= 2))}
-    boxes, sid = pixel_boxes(te), te.scene_id.to_numpy()
-    mm = np.memmap(post_path, np.uint8, "r", shape=(n_scenes, IMG, IMG, 3))
-    need = np.unique(np.concatenate(list(groups.values())))
-    polys = dict(zip(need, polygons(te.wkt_pre.to_numpy()[need])))
-    size = dtf.SIZE
-
-    def target(i):
-        crop = dtf_crop(np.asarray(mm[sid[i]]), boxes[i])
-        xa, ya, xb, yb = crop_window(boxes[i])
-        sx, sy = size / (xb - xa), size / (yb - ya)
-        mask = np.zeros((size, size), np.uint8)
-        for p in polys[i]:
-            cv2.fillPoly(mask, [np.round((p - [xa, ya]) * [sx, sy]).astype(np.int32)], 1)
-        kernel = np.ones((2 * int(round(CF_MARGIN * sy)) + 1, 2 * int(round(CF_MARGIN * sx)) + 1), np.uint8)
-        return crop, cv2.dilate(mask, kernel) > 0
-
-    @torch.no_grad()
-    def score(crops):
-        x = torch.stack([normalise(unjpeg(jpeg(c)), *norm) for c in crops]).cuda()
-        return model(x).float().cpu().numpy()
-
-    model.eval()
-    rows, originals = [], {}
-    variants = ["original", "intact context", "damaged context", "building gone"]
-    for gname, idx in groups.items():
-        out = {v: [] for v in variants}
-        for s in range(0, len(idx), batch):
-            items = {v: [] for v in variants}
-            for i in idx[s:s + batch]:
-                crop, keep = target(int(i))
-                items["original"].append(crop)
-                for v in ("intact context", "damaged context"):
-                    d = int(rng.choice(donors[v]))
-                    items[v].append(np.where(keep[..., None], crop, dtf_crop(np.asarray(mm[sid[d]]), boxes[d])))
-                items["building gone"].append(cv2.inpaint(np.ascontiguousarray(crop), keep.astype(np.uint8), 7,
-                                                          cv2.INPAINT_TELEA))
-            for v in variants:
-                out[v].append(score(items[v]))
-        rows.append({"targets": gname, "n": len(idx),
-                     **{v: float((np.concatenate(ps).argmax(1) >= 1).mean()) for v, ps in out.items()}})
-        originals[gname] = (idx, np.concatenate(out["original"]))
-        print(f"  counterfactual {gname}: done", flush=True)
-    return pd.DataFrame(rows), originals
-
-
 def evaluate(args):
     cfg = json.load(open(os.path.join(args.run, "config.json")))
     set_precision(cfg["precision"])
     norm = NORM[cfg["weights"]]
     os.makedirs(args.out, exist_ok=True)
     t0 = time.time()
-    scenes, b = load_tables(args.data)
-    b = b.merge(scenes[["scene_id", "disaster_type"]], on="scene_id")  # as harness.py
+    _, b = load_tables(args.data)
     te = b[(b.official == "test") & (b.label >= 0)].reset_index(drop=True)
     ds = PackedCrops(args.crops, "test", False, norm)
     assert (ds.building_id == te.building_id.to_numpy()).all(), "test crops are not in harness order"
@@ -433,8 +357,7 @@ def evaluate(args):
     loader = DataLoader(Subset(ds, sel), batch_size=args.eval_batch, shuffle=False, num_workers=n_workers(args),
                         pin_memory=True)
     probs = dtf.predict(model, loader, "cuda").astype(np.float32)
-    cat_all = categories(te, 64)
-    sub, y, cat = te.iloc[sel].reset_index(drop=True), te.label.to_numpy()[sel], cat_all[sel]
+    sub, y, cat = te.iloc[sel].reset_index(drop=True), te.label.to_numpy()[sel], categories(te)[sel]
     np.savez_compressed(os.path.join(args.out, "harness_preds.npz"), building_id=sub.building_id.to_numpy(), label=y,
                         probs=probs)
     # the standard table of harness.py
@@ -450,18 +373,8 @@ def evaluate(args):
     std.to_csv(os.path.join(args.out, "harness_standard.csv"), index=False)
     print(f"damage_triageformer ({args.run}): macro-F1 {m['macro_f1']:.3f} QWK {m['qwk']:.3f} "
           f"F1 {m['f1_0']:.3f}/{m['f1_1']:.3f}/{m['f1_2']:.3f}/{m['f1_3']:.3f} ({time.time() - t0:.0f}s)", flush=True)
-    print(std[["stratum", "n", "acc", "missed_minor", "missed_major", "missed_destroyed"]].round(3).to_string(index=False),
+    print(std[["stratum", "n", "acc", *(c for c in std if c.startswith("missed_"))]].round(3).to_string(index=False),
           flush=True)
-    if args.targets:
-        post = os.path.join(args.image_dir or args.data, "post.u8")
-        cf, originals = counterfactual(model, te, cat_all, post, len(scenes), norm, args.targets, args.cf_limit)
-        cf.to_csv(os.path.join(args.out, "harness_counterfactual.csv"), index=False)
-        print(cf.round(3).to_string(index=False), flush=True)
-        if not args.limit:  # the "original" variant must reproduce the standard predictions
-            for g, (idx, p) in originals.items():
-                agree = (p.argmax(1) == probs[idx].argmax(1)).mean()
-                print(f"  {g}: original vs standard argmax agreement {agree:.4f}, "
-                      f"max |dp| {np.abs(p - probs[idx]).max():.2e}", flush=True)
     print(f"done in {time.time() - t0:.0f}s", flush=True)
 
 
@@ -533,13 +446,11 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-5)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--eval-batch", type=int, default=128)
-    ap.add_argument("--workers", type=int, default=0, help="0 = allocated cores - 1")
+    ap.add_argument("--workers", type=int, default=0, help="0 = available cores - 1")
     ap.add_argument("--log-every", type=int, default=500)
     ap.add_argument("--stop-after", type=int, default=0, help="train at most this many epochs in this call")
-    ap.add_argument("--targets", type=int, default=1500, help="concordant counterfactual targets per group (0 = skip)")
     ap.add_argument("--limit", type=int, default=0, help="smoke test: random subset of this many crops")
     ap.add_argument("--max-iters", type=int, default=0, help="smoke test: iterations per epoch")
-    ap.add_argument("--cf-limit", type=int, default=0, help="smoke test: counterfactual targets per group")
     args = ap.parse_args()
     {"prepare": prepare, "train": train, "eval": evaluate, "bench": bench}[args.cmd](args)
 

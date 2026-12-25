@@ -7,7 +7,7 @@ of another date; the pasted building keeps its level and every other building is
 no-damage. Output (load_tables-compatible): scenes.csv (one row per sample, official =
 xfbd_<split>), buildings.csv (+ pasted flag and xbd_building_id, the same building in
 data/buildings.csv), pre.u8 / post.u8.
-Usage: python prep_xfbd.py --xfbd ../baselines/data/xfbd --split test --out data_xfbd_test
+Usage: python prep_xfbd.py --xfbd datasets/xFBD --split test --out data_xfbd_test
 """
 import argparse
 import glob
@@ -37,7 +37,7 @@ def add_dist_pasted(b):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--xfbd", default="../baselines/data/xfbd")
+    ap.add_argument("--xfbd", default="datasets/xFBD")
     ap.add_argument("--split", default="test", choices=["tier1", "test", "hold"])
     ap.add_argument("--xbd-data", default="data", help="our xBD tables, to link pasted buildings by uid")
     ap.add_argument("--out", required=True)

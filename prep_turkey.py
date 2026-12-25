@@ -1,23 +1,29 @@
 #!/usr/bin/env python
-"""Islahiye (2023 Turkiye earthquake) BRIGHT instance labels on the Maxar pre/post pair 'full',
-resampled to 0.5 m, for the footprint-conditioned evaluation (turkey_eval.py).
+"""The İslahiye scene of the 2023 Türkiye earthquake from public files, at 0.5 m, for turkey_eval.py (Sec. 3.4).
 
-Run ONCE in env bda_tc (rasterio 1.4.4): the JPEG-in-TIFF RGB decodes slightly differently
-across rasterio/GDAL versions, so every model reads the decoded, resampled arrays cached here.
+--images     folder with pre.tif and post.tif, the visual products 2022-12-27/10300100E0287700-visual.tif and
+             2023-02-07/1040010082698700-visual.tif under ard/37/031133012123 of the Maxar Open Data collection
+             Kahramanmaras-turkey-earthquake-23. Both lie on the same grid.
+--instances  instance labels of BRIGHT, turkey-earthquake_*_instance_damage.json with the georeference of their tile
+
+The polygons are moved from the BRIGHT tiles onto the image grid. An instance is scored when it is complete:
+  it is a single building with a valid polygon,
+  it is cut neither by the edge of its tile nor by that of the scene,
+  it holds at least one pixel centre, and all its pixels are valid in both images,
+  no pixel belongs to a second instance or to the bounding box of an instance with an invalid polygon.
+This keeps 2,496 of the 3,133 instances that touch the scene.
 
 Writes <out>/
-  pre.npy, post.npy   uint8 (H, W, 3) RGB, cv2.INTER_AREA resampling by 0.30517578125 / 0.5
-  ids.npy             int32 (H, W): row index + 1 of buildings.csv per pixel (0 = none),
-                      rasterised with cv2.fillPoly as harness.raster does
-  buildings.csv       the recommended_for_instance_scoring instances: building_id (= raster_id),
-                      scene_id 0, label 0/1/2 (intact / damaged / destroyed), wkt_pre (resampled
-                      pixels, x = col, y = row), minx..maxy, area (px), cx, cy (polygon centroid)
-  buildings_all.csv   every labelled instance record (also non-recommended), same columns plus
-                      'recommended', for the neighbourhood sensitivity analysis only
-  meta.json           sizes, scale, counts, environment
-Usage: python prep_turkey.py [--out data_turkey]
+  pre.npy, post.npy   uint8 RGB (H, W, 3), resampled with cv2.INTER_AREA
+  buildings.csv       the scored instances, with building_id (order by tile and instance), scene_id 0, label (0 intact,
+                      1 damaged, 2 destroyed), polygon in resampled pixels, bounds, area and centroid
+  ids.npy             int32 (H, W), row of buildings.csv plus one at every footprint pixel, 0 elsewhere
+The paper used rasterio 1.4.4. Other versions of GDAL can decode the JPEG images with slightly different values.
+
+python prep_turkey.py --images datasets/islahiye --instances datasets/BRIGHT/target_instance_level --out data_turkey
 """
 import argparse
+import glob
 import json
 import os
 
@@ -25,71 +31,89 @@ import cv2
 import numpy as np
 import pandas as pd
 import rasterio
-from shapely.affinity import scale as shp_scale
-from shapely import wkt as shapely_wkt
-from shapely.geometry import shape
+from affine import Affine
+from rasterio.enums import MergeAlg
+from rasterio.features import rasterize
+from shapely.affinity import scale
+from shapely.geometry import Polygon, box
 
-ROOT = "datasets/islahiye"
-SRC_PX, DST_PX = 0.30517578125, 0.5
+PX = 0.5              # pixel size of the output (m)
+EDGE = 0.01           # a polygon this close to the edge of its tile is cut (px)
+
+
+def instances(folder, grid, epsg, size):
+    """The instances that touch the scene, ordered by tile and instance, with polygons in pixels of the images."""
+    rows = []
+    for f in sorted(glob.glob(os.path.join(folder, "turkey-earthquake_*_instance_damage.json"))):
+        with open(f, encoding="utf-8-sig") as fh:
+            d = json.load(fh)
+        tile, geo = d["images"][0], d["images"][0]["geo_reference"]
+        if geo["epsg"] != epsg:
+            continue
+        for a in sorted(d["annotations"], key=lambda a: a["id"]):
+            ring = np.asarray(max(a["segmentation"], key=len), float).reshape(-1, 2)
+            x = (geo["origin_lon"] + ring[:, 0] * geo["pixel_size_lon"] - grid.c) / grid.a
+            y = (geo["origin_lat"] - ring[:, 1] * geo["pixel_size_lat"] - grid.f) / grid.e
+            p = Polygon(np.stack([x, y], 1))
+            x0, y0, x1, y1 = p.bounds
+            if x1 <= 0 or y1 <= 0 or x0 >= size or y0 >= size:
+                continue
+            cut = ring.min() <= EDGE or ring.max() >= tile["width"] - EDGE or x0 < 0 or y0 < 0 or x1 > size or y1 > size
+            rows.append({"building_id": len(rows) + 1, "label": a["category_id"] - 1, "polygon": p,
+                         "single": not a["iscrowd"] and p.is_valid and not cut})
+    return pd.DataFrame(rows)
+
+
+def complete(b, valid):
+    """The instances that meet all conditions of the docstring. valid marks the pixels that both images cover."""
+    def paint(shapes, shape=valid.shape, x0=0, y0=0, **kwargs):
+        return rasterize([(s, 1) for s in shapes], out_shape=shape, transform=Affine.translation(x0, y0), dtype="uint8", **kwargs)
+    clear = valid & (paint(b.polygon, merge_alg=MergeAlg.add) == 1)
+    clear &= paint([box(*p.bounds) for p in b.polygon if not p.is_valid]) == 0
+    keep = b.single.to_numpy().copy()
+    for i in np.flatnonzero(keep):
+        x0, y0, x1, y1 = b.polygon[i].bounds
+        x0, y0, x1, y1 = int(x0), int(y0), int(np.ceil(x1)), int(np.ceil(y1))
+        inside = paint([b.polygon[i]], (y1 - y0, x1 - x0), x0, y0) > 0
+        keep[i] = inside.any() and clear[y0:y1, x0:x1][inside].all()
+    return b[keep].reset_index(drop=True)
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--images", default="datasets/islahiye")
+    ap.add_argument("--instances", default="datasets/BRIGHT/target_instance_level")
     ap.add_argument("--out", default="data_turkey")
-    ap.add_argument("--redo-images", action="store_true", help="decode and resample again even if the .npy exist")
-    a = ap.parse_args()
-    os.makedirs(a.out, exist_ok=True)
-    s = SRC_PX / DST_PX
-    pairs = {p["id"]: p for p in json.load(open(os.path.join(ROOT, "pairs.json")))["pairs"]}
-    pair = pairs["full"]
-    H = W = None
+    args = ap.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+    grids, valid = [], True
     for k in ("pre", "post"):
-        if os.path.exists(os.path.join(a.out, f"{k}.npy")) and not a.redo_images:
-            H, W = np.load(os.path.join(a.out, f"{k}.npy"), mmap_mode="r").shape[:2]
-            print(f"{k}: kept {a.out}/{k}.npy ({H} x {W})", flush=True)
-            continue
-        with rasterio.open(os.path.join(ROOT, pair[k])) as src:
-            assert src.count == 3 and src.dtypes[0] == "uint8", (src.count, src.dtypes)
-            assert abs(src.transform.a - SRC_PX) < 1e-9 and src.crs.to_epsg() == 32637
-            img = np.ascontiguousarray(src.read().transpose(1, 2, 0))  # RGB, (H, W, 3)
-        h, w = img.shape[:2]
-        H, W = int(round(h * s)), int(round(w * s))
-        out = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
-        np.save(os.path.join(a.out, f"{k}.npy"), out)
-        print(f"{k}: {img.shape} -> {out.shape}, mean {out.reshape(-1, 3).mean(0).round(1)}", flush=True)
-        del img, out
+        with rasterio.open(os.path.join(args.images, f"{k}.tif")) as src:
+            grids.append((src.transform, src.crs.to_epsg(), src.width, src.height))
+            valid = valid & (src.dataset_mask() > 0)
+            image = np.ascontiguousarray(src.read().transpose(1, 2, 0))
+        factor = grids[0][0].a / PX
+        n = round(len(image) * factor)
+        np.save(os.path.join(args.out, f"{k}.npy"), cv2.resize(image, (n, n), interpolation=cv2.INTER_AREA))
+        print(f"{k}: {image.shape} to {n} x {n} pixels of {PX} m", flush=True)
+        del image
+    grid, epsg, size, height = grids[0]
+    if grids[1] != grids[0] or size != height:
+        raise ValueError("both images must be square and lie on the same grid")
 
-    cat = {r["id"]: r for r in json.load(open(os.path.join(ROOT, pair["instance_catalog"])))["instances"]}
-    feats = json.load(open(os.path.join(ROOT, pair["pixel_vectors"])))["features"]
-    rows = []
-    for f in feats:
-        c = cat[f["id"]]  # instanceId is the source annotation id; join on the tile:annotation key
-        assert c["raster_id"] == f["raster_id"] and c["classId"] == f["classId"]
-        g = shp_scale(shape(f["geometry"]), s, s, origin=(0, 0))
-        minx, miny, maxx, maxy = g.bounds
-        rows.append({"building_id": int(c["raster_id"]), "scene_id": 0, "label": int(c["classId"]) - 1,
-                     "recommended": bool(c["recommended_for_instance_scoring"]), "source_id": c["id"],
-                     "split": c["split"], "wkt_pre": g.wkt, "minx": minx, "miny": miny, "maxx": maxx, "maxy": maxy,
-                     "area": g.area, "cx": g.centroid.x, "cy": g.centroid.y})
-    allb = pd.DataFrame(rows).sort_values("building_id").reset_index(drop=True)
-    allb.to_csv(os.path.join(a.out, "buildings_all.csv"), index=False)
-    b = allb[allb.recommended].drop(columns="recommended").reset_index(drop=True)
-    b.to_csv(os.path.join(a.out, "buildings.csv"), index=False)
-
-    ids = np.zeros((H, W), np.int32)
-    for k, w in enumerate(b.wkt_pre):
-        g = shapely_wkt.loads(w)
-        for p in getattr(g, "geoms", [g]):
-            cv2.fillPoly(ids, [np.round(np.asarray(p.exterior.coords)).astype(np.int32)], k + 1)
-    np.save(os.path.join(a.out, "ids.npy"), ids)
-    npx = np.bincount(ids.ravel(), minlength=len(b) + 1)[1:]
-    meta = {"source": ROOT, "pair": "full", "src_px_m": SRC_PX, "dst_px_m": DST_PX, "scale": s, "size": [H, W],
-            "resample": "cv2.INTER_AREA", "rasterio": rasterio.__version__, "gdal": rasterio.__gdal_version__,
-            "cv2": cv2.__version__, "n_records": len(allb), "n_scored": len(b),
-            "scored_per_label": {int(k): int(v) for k, v in b.label.value_counts().sort_index().items()},
-            "buildings_without_pixels": int((npx == 0).sum())}
-    json.dump(meta, open(os.path.join(a.out, "meta.json"), "w"), indent=1)
-    print(json.dumps(meta, indent=1))
+    every = instances(args.instances, grid, epsg, size)
+    b = complete(every, valid)
+    g = [scale(p, factor, factor, origin=(0, 0)) for p in b.polygon]
+    b = pd.DataFrame({"building_id": b.building_id, "scene_id": 0, "label": b.label, "wkt_pre": [p.wkt for p in g],
+                      **dict(zip(("minx", "miny", "maxx", "maxy"), np.array([p.bounds for p in g]).T)),
+                      "area": [p.area for p in g], "cx": [p.centroid.x for p in g], "cy": [p.centroid.y for p in g]})
+    b.to_csv(os.path.join(args.out, "buildings.csv"), index=False)
+    ids = np.zeros((n, n), np.int32)
+    for k, p in enumerate(g):
+        cv2.fillPoly(ids, [np.round(p.exterior.coords).astype(np.int32)], k + 1)
+    np.save(os.path.join(args.out, "ids.npy"), ids)
+    print(f"{len(every)} instances in the scene, {len(b)} complete, {b.label.value_counts().sort_index().tolist()} "
+          "intact, damaged and destroyed")
 
 
 if __name__ == "__main__":

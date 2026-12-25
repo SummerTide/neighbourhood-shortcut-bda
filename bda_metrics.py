@@ -10,7 +10,7 @@ import os
 import numpy as np
 from sklearn.metrics import balanced_accuracy_score, cohen_kappa_score, f1_score, roc_auc_score
 
-N_CLASSES = int(os.environ.get("BDA_N_CLASSES", 4))  # 3 for DisasterM3 (intact / damaged / destroyed)
+N_CLASSES = int(os.environ.get("BDA_N_CLASSES", 4))  # 3 for BRIGHT (intact, damaged, destroyed)
 
 
 def _scores(y, p):
@@ -28,20 +28,6 @@ def _scores(y, p):
         out["auc_ovr"] = float(roc_auc_score(y, pe / pe.sum(1, keepdims=True), multi_class="ovr", labels=range(N_CLASSES)))
     if 0 < (y > 0).mean() < 1:
         out["auc_bin"] = float(roc_auc_score((y > 0).astype(int), 1 - p[:, 0]))
-    return out
-
-
-def pred_metrics(y, pred):
-    """Scores from hard predictions where -1 marks a building without a prediction
-    (counted as wrong for F1; QWK over predicted buildings only)."""
-    f1 = f1_score(y, pred, labels=range(N_CLASSES), average=None, zero_division=0)
-    out = {f"f1_{c}": float(f1[c]) for c in range(N_CLASSES)}
-    out["macro_f1"] = float(f1.mean())
-    out["hmean_f1"] = float(N_CLASSES / np.sum(1.0 / np.clip(f1, 1e-6, None)))
-    has = pred >= 0
-    out["coverage"] = float(has.mean())
-    out["qwk"] = float(cohen_kappa_score(y[has], pred[has], weights="quadratic")) if has.sum() > 1 else float("nan")
-    out["acc"] = float((pred == y).mean())
     return out
 
 

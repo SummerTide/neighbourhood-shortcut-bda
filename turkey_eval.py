@@ -17,7 +17,9 @@ shifted into them (harness.score). Crops that reach past the scene edge are zero
 tile edges.
 
 Writes <out>/<model>/turkey_preds.npz (building_id, label, probs (n, 4) over the xBD levels).
-Usage: python turkey_eval.py --model changeos_r101 [more models] [--region x0,y0,w,h] [--out results/turkey]
+--post-shift dx,dy moves the post-event image by whole pixels against the pre-event image and the footprints, to test
+the sensitivity to the remaining registration offset.
+Usage: python turkey_eval.py --model changeos_r101 [more models] [--post-shift dx,dy] [--region x0,y0,w,h]
 """
 import argparse
 import os
@@ -42,10 +44,20 @@ def grid(n):
     return pos if pos[-1] == n - IMG else pos + [n - IMG]
 
 
-def load(data, region):
+def shifted(img, dx, dy):
+    """img moved by (dx, dy) px, zero at the edges it leaves."""
+    out = np.zeros_like(img)
+    H, W = img.shape[:2]
+    out[max(dy, 0):H + min(dy, 0), max(dx, 0):W + min(dx, 0)] = img[max(-dy, 0):H - max(dy, 0), max(-dx, 0):W - max(dx, 0)]
+    return out
+
+
+def load(data, region, post_shift=(0, 0)):
     b = pd.read_csv(os.path.join(data, "buildings.csv"))
     pre = np.load(os.path.join(data, "pre.npy"), mmap_mode="r")
     post = np.load(os.path.join(data, "post.npy"), mmap_mode="r")
+    if tuple(post_shift) != (0, 0):
+        post = shifted(np.asarray(post), *post_shift)
     ids = np.load(os.path.join(data, "ids.npy"), mmap_mode="r")
     keep = np.ones(len(b), bool)
     if region is not None:  # smoke test: buildings whose bounding box lies inside the region
@@ -131,14 +143,17 @@ def building_model_probs(model, b, keep, pre, post, ids):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", nargs="+", required=True, choices=tile_models.available())
-    ap.add_argument("--data", default=os.path.join(HERE, "data_turkey"))
-    ap.add_argument("--out", default=os.path.join(HERE, "results", "turkey"))
+    ap.add_argument("--data", default=os.path.join(HERE, "data_turkey_regint"))
+    ap.add_argument("--out", default=os.path.join(HERE, "results", "turkey_regint"))
+    ap.add_argument("--post-shift", default="0,0", help="dx,dy (px) of the post-event image, written --post-shift=-1,0 if negative")
     ap.add_argument("--region", default=None, help="x0,y0,w,h (resampled px): smoke test on the buildings inside")
     ap.add_argument("--skip-done", action="store_true", help="skip models whose turkey_preds.npz exists")
     args = ap.parse_args()
     region = None if args.region is None else tuple(int(v) for v in args.region.split(","))
-    b, keep, pre, post, ids = load(args.data, region)
+    shift = tuple(int(v) for v in args.post_shift.split(","))
+    b, keep, pre, post, ids = load(args.data, region, shift)
     print(f"{keep.sum()} scored buildings (labels {np.bincount(b.label[keep], minlength=3).tolist()})", flush=True)
+    failed = []
     for name in args.model:
         f = os.path.join(args.out, name, "turkey_preds.npz")
         if args.skip_done and os.path.exists(f):
@@ -151,10 +166,11 @@ def main():
                 probs = building_model_probs(model, b, keep, pre, post, ids)
             else:
                 probs = tile_model_probs(model, b, keep, pre, post, ids, region)
-        except Exception as e:  # keep going with the other models of the job; the log says what failed
+        except Exception as e:  # the other models are still scored
             import traceback
             traceback.print_exc()
             print(f"{name}: FAILED ({type(e).__name__}: {e})", flush=True)
+            failed.append(name)
             continue
         os.makedirs(os.path.dirname(f), exist_ok=True)
         np.savez_compressed(f, building_id=b.building_id.to_numpy()[keep], label=b.label.to_numpy()[keep],
@@ -166,7 +182,8 @@ def main():
         del model
         import torch
         torch.cuda.empty_cache()
-    print("done", flush=True)
+    if failed:
+        raise SystemExit("not scored: " + ", ".join(failed))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,6 @@ Inference as in bda_benchmark/script/standard_ML/infer_*.py: pre-event optical R
 The damage head has four classes (background, intact, damaged, destroyed); channels 1-3 are the
 three BRIGHT damage levels.
 """
-import os
 import sys
 
 import numpy as np
